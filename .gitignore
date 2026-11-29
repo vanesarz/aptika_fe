@@ -42,5 +42,8 @@ next-env.d.ts
 # Workspace
 *.code-workspace
 
+# Local exports and reports
+/output/
+
 # Other
 package-lock.json

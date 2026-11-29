@@ -1,101 +1,51 @@
 "use client";
 
-import { useState } from "react";
+import { Award } from "lucide-react";
 import { TautanDokumenMagang } from "./TautanDokumenMagang";
-import { FormValidasiMagang } from "./FormValidasiMagang";
-import { gayaKopSuratMagang, kopSuratMagang, namaDinasMagang } from "./kopSuratMagang";
-import { MagangWorkflow, DokumenMagang, JenisDokumenMagang, simpanDokumenMagang } from "@/services/magangWorkflow";
+import { isMagangPeriodEnded, MagangWorkflow } from "@/services/magangWorkflow";
 
 export const escapeMagangHtml = (value: unknown) => String(value ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]!));
-const labels: Record<JenisDokumenMagang, string> = { penerimaan: "Surat penerimaan", selesai: "Surat selesai magang", penilaian: "Lembar nilai disahkan" };
 
-export function MagangDokumenPanel({ participant: p, isAdmin, canManage, busy, action }: {
-  participant: MagangWorkflow; isAdmin: boolean; canManage: boolean; busy: boolean;
-  action: (work: () => Promise<unknown>) => Promise<void>;
+export function MagangDokumenPanel({ participant: p, canManage, busy, action, isParticipant, certificateReady, onPublishCertificate }: {
+  participant: MagangWorkflow; canManage: boolean; busy: boolean;
+  action: (work: () => Promise<unknown>, keepOpen?: boolean) => Promise<void>;
+  isParticipant: boolean; certificateReady: boolean; onPublishCertificate: () => Promise<unknown>;
 }) {
-  return <div className="space-y-3 border-t pt-4">
-    <h4 className="font-semibold">Administrasi surat</h4>
-    <p className="text-xs text-slate-600">Catat perkembangan surat agar mentor dan staf terkait dapat melihat status yang sama. Draf perlu disesuaikan dengan template resmi dinas.</p>
-    {(Object.keys(labels) as JenisDokumenMagang[]).map(jenis => <DocumentForm key={jenis} participant={p}
-      jenis={jenis} document={p.dokumens?.find(d => d.jenis === jenis)} isAdmin={isAdmin}
-      canManage={canManage} busy={busy} action={action} />)}
+  return <div className="space-y-4 rounded-2xl border border-slate-200 bg-slate-50/70 p-4 dark:border-slate-700 dark:bg-slate-800/40">
+    <div className="flex items-start gap-3">
+      <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-blue-50 text-blue-700 dark:bg-blue-950 dark:text-blue-300"><Award size={19} aria-hidden="true" /></span>
+      <div><h4 className="font-semibold text-slate-900 dark:text-slate-100">Sertifikat selesai magang</h4><p className="mt-0.5 text-sm text-slate-500 dark:text-slate-400">Sertifikat diterbitkan setelah seluruh persyaratan magang selesai.</p></div>
+    </div>
+    <CertificateDocument participant={p} isParticipant={isParticipant} canManage={canManage}
+      busy={busy} action={action} certificateReady={certificateReady} onPublishCertificate={onPublishCertificate} />
   </div>;
 }
 
-function DocumentForm({ participant: p, jenis, document: d, isAdmin, canManage, busy, action }: {
-  participant: MagangWorkflow; jenis: JenisDokumenMagang; document?: DokumenMagang;
-  isAdmin: boolean; canManage: boolean; busy: boolean; action: (work: () => Promise<unknown>) => Promise<void>;
+function CertificateDocument({ participant: p, isParticipant, canManage, busy, action, certificateReady, onPublishCertificate }: {
+  participant: MagangWorkflow; isParticipant: boolean; canManage: boolean;
+  busy: boolean; action: (work: () => Promise<unknown>, keepOpen?: boolean) => Promise<void>;
+  certificateReady: boolean; onPublishCertificate: () => Promise<unknown>;
 }) {
-  const [status, setStatus] = useState("diproses");
-  const [number, setNumber] = useState(d?.nomor || "");
-  const [signer, setSigner] = useState(d?.pengesah || "");
-  const [note, setNote] = useState(d?.catatan || "");
-  const [file, setFile] = useState<File | null>(null);
-  const print = () => {
-    const popup = window.open("", "_blank");
-    if (!popup) { alert("Izinkan pop-up untuk mencetak draf."); return; }
-    const penerimaan = jenis === "penerimaan";
-    const kop = penerimaan
-      ? kopSuratMagang(window.location.origin, `<h1>SURAT PENERIMAAN MAGANG</h1>${namaDinasMagang}`)
-      : `<p><b>DRAF — BELUM DISAHKAN</b></p><h1>${labels[jenis]}</h1><p>Dinas Komunikasi dan Informatika Provinsi Jawa Barat</p>`;
+  if (p.sertifikat_file) {
+    return <TautanDokumenMagang label="Sertifikat magang" downloadFilename={`Sertifikat Magang - ${p.nama}.pdf`} href={p.sertifikat_file} authenticated={isParticipant} />;
+  }
+  const pendingRequirements = [
+    p.status_seleksi !== "diterima" ? "seleksi belum diterima" : "",
+    !isMagangPeriodEnded(p.tgl_selesai) ? "periode magang belum selesai" : "",
+    !p.nda_validated_at ? "NDA belum disetujui" : "",
+    !p.dinilai_at ? "penilaian belum disimpan" : "",
+  ].filter(Boolean);
 
-    popup.document.write(`
-      <!DOCTYPE html>
-      <html lang="id">
-      <head>
-        <meta charset="UTF-8">
-        <title>Draf ${labels[jenis]}</title>
-        <style>
-          ${penerimaan ? `
-            ${gayaKopSuratMagang}
-            body { font: 10pt/1.45 Arial, Helvetica, sans-serif; margin: 0; }
-            .title-header h1 { font: inherit; margin: 0; }
-          ` : `
-            body { font-family: Arial; padding: 48px; line-height: 1.8; }
-            h1 { font-size: 22px; }
-          `}
-          dt { font-weight: bold; }
-        </style>
-      </head>
-      <body>
-        ${kop}
-        <dl>
-          <dt>Nama peserta</dt><dd>${escapeMagangHtml(p.nama)}</dd>
-          <dt>NIM / NIS</dt><dd>${escapeMagangHtml(p.nim)}</dd>
-          <dt>Institusi</dt><dd>${escapeMagangHtml(p.nama_kampus)}</dd>
-          <dt>Jurusan</dt><dd>${escapeMagangHtml(p.jurusan)}</dd>
-          <dt>Periode</dt><dd>${escapeMagangHtml(p.tgl_mulai)} s.d. ${escapeMagangHtml(p.tgl_selesai)}</dd>
-        </dl>
-        <p>${penerimaan ? "Data di atas adalah peserta yang diterima pada proses seleksi magang." : "Draf ini disiapkan untuk administrasi akhir periode magang peserta di atas."}</p>
-        <p>Nomor surat, isi, tanggal, dan pejabat penandatangan mengikuti template serta prosedur dinas. Draf ini belum merupakan dokumen resmi.</p>
-        <script>window.onload = function () { window.print(); };</script>
-      </body>
-      </html>
-    `);
-    popup.document.close();
-  };
-  return <details className="rounded-lg border bg-white p-3">
-    <summary className="cursor-pointer text-sm font-semibold">{labels[jenis]} · {d?.status.replaceAll("_", " ") || "belum diproses"}</summary>
-    <div className="mt-3 space-y-3 text-sm">
-      {d?.nomor && <p>Nomor: {d.nomor} · Pengesah: {d.pengesah || "belum dicatat"}</p>}
-      {d?.file && <TautanDokumenMagang label={d.status === "disahkan" ? "Dokumen disahkan" : "Berkas sebelumnya (perlu ditinjau)"} href={d.file} />}
-      {jenis !== "penilaian" && <button type="button" onClick={print} className="text-blue-700 underline">Cetak draf / simpan PDF</button>}
-      {canManage && d?.status !== "disahkan" && (jenis !== "penilaian" || p.dinilai_at) && <FormValidasiMagang className="space-y-3" onSubmit={e => {
-        e.preventDefault(); const data = new FormData(); data.append("jenis", jenis); data.append("status", status);
-        if (number) data.append("nomor", number); if (signer) data.append("pengesah", signer);
-        data.append("catatan", note); if (file) data.append("file", file);
-        action(() => simpanDokumenMagang(p.id, data));
-      }}>
-        <label className="block">Status<select value={status} onChange={e => setStatus(e.target.value)} className="block w-full border rounded-lg p-2">
-          <option value="diproses">Sedang diproses</option>{isAdmin && <option value="disahkan">Sudah disahkan (unggah dokumen resmi)</option>}
-        </select></label>
-        <label className="block">Nomor resmi<input required={status === "disahkan"} value={number} maxLength={255} onChange={e => setNumber(e.target.value)} className="block w-full border rounded-lg p-2" /></label>
-        <label className="block">Pejabat pengesah sesuai dokumen<input required={status === "disahkan"} value={signer} maxLength={255} onChange={e => setSigner(e.target.value)} className="block w-full border rounded-lg p-2" /></label>
-        {status === "disahkan" && <label className="block">Dokumen disahkan (PDF, maks. 10 MB)<input required type="file" accept="application/pdf" onChange={e => setFile(e.target.files?.[0] || null)} className="block w-full py-2" /></label>}
-        <label className="block">Catatan<textarea value={note} maxLength={5000} onChange={e => setNote(e.target.value)} className="block w-full border rounded-lg p-2" /></label>
-        <button disabled={busy} className="rounded-lg bg-blue-700 text-white px-3 py-2 disabled:opacity-50">Simpan status surat</button>
-      </FormValidasiMagang>}
-      {d?.catatan && <p>Catatan: {d.catatan}</p>}
+  return <div className="rounded-xl border border-slate-200 bg-white px-3 py-2.5 dark:border-slate-700 dark:bg-slate-900">
+    <div className="flex min-w-0 items-center gap-3">
+      <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-blue-50 text-blue-700 dark:bg-blue-950 dark:text-blue-300"><Award size={17} aria-hidden="true" /></span>
+      <div className="min-w-0 flex-1">
+        <p className="text-sm font-semibold text-slate-800 dark:text-slate-100">Sertifikat magang</p>
+        <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">{certificateReady ? "Siap diterbitkan" : `Menunggu ${pendingRequirements.join(", ") || "pembaruan data"}.`}</p>
+      </div>
+      {canManage && certificateReady && <button type="button" disabled={busy} onClick={() => action(onPublishCertificate, true)} className="inline-flex min-h-10 shrink-0 items-center gap-2 rounded-xl bg-blue-700 px-3.5 py-2 text-sm font-semibold text-white shadow-sm transition hover:bg-blue-800 disabled:cursor-not-allowed disabled:opacity-50">
+        <Award size={16} aria-hidden="true" />{busy ? "Memproses..." : "Terbitkan sertifikat"}
+      </button>}
     </div>
-  </details>;
+  </div>;
 }

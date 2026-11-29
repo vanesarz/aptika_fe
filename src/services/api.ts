@@ -533,6 +533,22 @@ export const getMasterNdaList = async () => {
   return res.data;
 };
 
+export type MagangNdaTemplate = {
+  id: number;
+  judul: string;
+  nama_pihak_pertama: string;
+  nip_pihak_pertama: string | null;
+  jabatan_pihak_pertama: string | null;
+  instansi_pihak_pertama: string | null;
+  klausul_perjanjian: string | null;
+  is_active: boolean;
+};
+
+export const getMagangNdaTemplate = async (): Promise<MagangNdaTemplate> => {
+  const res = await api.get<{ success: boolean; data: MagangNdaTemplate }>("/magang/nda-template");
+  return res.data.data;
+};
+
 export const createMasterNda = async (payload: {
   judul: string;
   nama_pihak_pertama: string;
@@ -1487,12 +1503,17 @@ export const deleteMagang = async (id: number) => {
   return res.data;
 };
 
-export const uploadMagangNda = async (id: number, file: File) => {
+export const uploadMagangNda = async (id: number, file: File): Promise<{ success: boolean; data: { nda_file: string } }> => {
   const formData = new FormData();
   formData.append("nda_file", file);
-  const res = await api.post(`/magang/${id}/upload-nda`, formData, {
+  const res = await api.post<{ success: boolean; data: { nda_file: string } }>(`/magang/${id}/upload-nda`, formData, {
     headers: { "Content-Type": "multipart/form-data" },
   });
+  return res.data;
+};
+
+export const deleteMagangNda = async (id: number) => {
+  const res = await api.delete(`/magang/${id}/nda`);
   return res.data;
 };
 

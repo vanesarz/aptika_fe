@@ -14,6 +14,7 @@ export interface ConfirmModalProps {
   cancelText?: string;
   isDanger?: boolean;
   loading?: boolean;
+  aboveModal?: boolean;
 }
 
 export default function ConfirmModal({
@@ -26,6 +27,7 @@ export default function ConfirmModal({
   cancelText = "Batal",
   isDanger = true,
   loading = false,
+  aboveModal = false,
 }: ConfirmModalProps) {
   const dialogRef = useDialog(isOpen, onClose, loading);
   const titleId = React.useId();
@@ -34,7 +36,7 @@ export default function ConfirmModal({
   if (!isOpen) return null;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+    <div className={`fixed inset-0 ${aboveModal ? "z-[90]" : "z-50"} flex items-center justify-center p-4`}>
       {/* Backdrop */}
       <div
         className="fixed inset-0 bg-slate-900/40 backdrop-blur-sm transition-opacity"

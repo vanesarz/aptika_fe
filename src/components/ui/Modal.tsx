@@ -53,11 +53,11 @@ export default function Modal({
         tabIndex={-1}
         className={`
           relative w-full ${fullscreen ? "h-dvh max-w-none rounded-none" : `${sizeClasses[size]} max-h-[90vh] rounded-2xl`} bg-white dark:bg-[#0d1d36] shadow-xl border border-slate-100 dark:border-slate-800
-          overflow-hidden flex flex-col z-10 animate-in fade-in zoom-in-95 duration-200
+          min-h-0 overflow-hidden flex flex-col z-10 animate-in fade-in zoom-in-95 duration-200
         `}
       >
         {/* Header */}
-        <div className="flex items-center justify-between px-6 py-4 border-b border-slate-100 dark:border-slate-800">
+        <div className="flex shrink-0 items-center justify-between px-6 py-4 border-b border-slate-100 dark:border-slate-800">
           <h3 id={titleId} className="text-base font-bold text-slate-900 dark:text-slate-100">
             {title || "Konfirmasi"}
           </h3>
@@ -75,7 +75,7 @@ export default function Modal({
         </div>
 
         {/* Content */}
-        <div className="flex-1 px-6 py-5 overflow-y-auto text-sm text-slate-600 dark:text-slate-300 leading-relaxed scrollbar-hide">
+        <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-6 py-5 text-sm text-slate-600 dark:text-slate-300 leading-relaxed scrollbar-hide">
           {children}
         </div>
 

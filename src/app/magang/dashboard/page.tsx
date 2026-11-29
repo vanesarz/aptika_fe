@@ -4,17 +4,18 @@ import { createPortal } from "react-dom";
 import ConfirmModal from "@/components/ui/ConfirmModal";
 import axios from "axios";
 import { useEffect, useRef, useState } from "react";
-import { Users, UserCheck, Eye, Edit, Pencil, Trash2, Plus, Printer, Upload, Download, FileText, Search, RotateCcw, GraduationCap, ClipboardList, CheckCircle2, Award, ArrowDownRight, ClipboardCheck } from "lucide-react";
-import { getMagangList, getMagangById, deleteMagang, updateMagang, uploadMagangNda, getBidangs } from "@/services/api";
+import { Users, UserCheck, Eye, Edit, Pencil, Trash2, Plus, Download, FileText, Search, RotateCcw, GraduationCap, ClipboardList, CheckCircle2, Award, ArrowDownRight, ClipboardCheck } from "lucide-react";
+import { getMagangList, getMagangById, deleteMagang, updateMagang, getBidangs, getMagangNdaTemplate } from "@/services/api";
 import { IdentitasMagangFields, emptyIdentitasMagang, appendIdentitasMagang } from "@/components/magang/IdentitasMagangFields";
 import { FormPendaftaranMagang } from "@/components/magang/FormPendaftaranMagang";
 import { FormValidasiMagang } from "@/components/magang/FormValidasiMagang";
 import { Modal } from "@/components/ui/Modal";
 import { MagangDetailPeserta } from "@/components/magang/MagangDetailPeserta";
 import { SalinLinkPendaftaranMagang } from "@/components/magang/SalinLinkPendaftaranMagang";
-import { gayaKopSuratMagang, kopSuratMagang, namaDinasMagang } from "@/components/magang/kopSuratMagang";
+import { gayaKopSuratMagang, kopSuratMagang } from "@/components/magang/kopSuratMagang";
 import { SortMagang, sortMagang } from "@/components/magang/sortMagang";
 import { useAuthStore } from "@/store/useAuthStore";
+import { isMagangPeriodEnded, terbitkanDrafSertifikatMagang } from "@/services/magangWorkflow";
 
 const kartuStatusMagang = [
   { value: "Diterima", label: "Total Peserta Magang", Icon: Users, accent: "bg-amber-50 text-amber-700 dark:bg-amber-950/60 dark:text-amber-300", stripe: "from-amber-500 to-yellow-400" },
@@ -139,6 +140,78 @@ const formatCertificatePeriod = (tglMulaiStr: string, tglSelesaiStr: string) => 
   return `${startDay} ${startMonth} ${startYear} s.d ${endDay} ${endMonth} ${endYear}`;
 };
 
+async function createCertificatePdf(htmlContent: string): Promise<Blob> {
+  const frame = document.createElement("iframe");
+  frame.title = "Pratinjau sertifikat magang";
+  frame.setAttribute("aria-hidden", "true");
+  frame.style.cssText = "position:fixed;left:-12000px;top:0;width:1123px;height:794px;border:0";
+  document.body.append(frame);
+  let rendererFontFace: FontFace | null = null;
+
+  try {
+    const loaded = new Promise<void>((resolve, reject) => {
+      frame.addEventListener("load", () => resolve(), { once: true });
+      frame.addEventListener("error", () => reject(new Error("Gagal memuat template sertifikat.")), { once: true });
+    });
+    frame.srcdoc = htmlContent;
+    await loaded;
+
+    const frameDocument = frame.contentDocument;
+    if (!frameDocument?.body) throw new Error("Template sertifikat tidak dapat dibaca.");
+    const recipientNameElement = frameDocument.querySelector<HTMLElement>(".recipient-name");
+    const recipientName = recipientNameElement?.textContent?.trim();
+    if (!recipientName || !recipientNameElement) throw new Error("Nama peserta pada sertifikat tidak ditemukan.");
+    const fontUrl = new URL("/fonts/GreatVibes-Regular.ttf", window.location.origin).href;
+    rendererFontFace = new FontFace("Great Vibes", `url("${fontUrl}")`, { style: "normal", weight: "400" });
+    await rendererFontFace.load();
+    document.fonts.add(rendererFontFace);
+    const [greatVibesFaces, poppinsRegularFaces, poppinsBoldFaces] = await Promise.all([
+      frameDocument.fonts.load('400 58pt "Great Vibes"', recipientName),
+      frameDocument.fonts.load('400 16pt "Poppins"', "Sertifikat"),
+      frameDocument.fonts.load('700 49pt "Poppins"', "Sertifikat"),
+    ]);
+    await frameDocument.fonts.ready;
+    if (!greatVibesFaces.length || !poppinsRegularFaces.length || !poppinsBoldFaces.length) {
+      throw new Error("Font Poppins atau Great Vibes gagal dimuat. Sertifikat tidak dapat dibuat tanpa font yang benar.");
+    }
+    const nameMeasureContext = frameDocument.createElement("canvas").getContext("2d");
+    if (!nameMeasureContext) throw new Error("Ukuran nama peserta tidak dapat dihitung.");
+    const maxNameFontSize = 58;
+    const maxNameWidth = 790;
+    nameMeasureContext.font = `400 ${maxNameFontSize}pt "Great Vibes"`;
+    const nameWidth = nameMeasureContext.measureText(recipientName).width;
+    const fittedNameFontSize = Math.min(maxNameFontSize, maxNameFontSize * maxNameWidth / nameWidth);
+    recipientNameElement.style.fontSize = `${fittedNameFontSize}pt`;
+    recipientNameElement.style.whiteSpace = "nowrap";
+    await Promise.all(Array.from(frameDocument.images, image => image.decode()));
+
+    const [{ default: html2canvas }, { jsPDF }] = await Promise.all([
+      import("html2canvas"),
+      import("jspdf"),
+    ]);
+    const canvas = await html2canvas(frameDocument.body, {
+      backgroundColor: "#ffffff",
+      height: 794,
+      onclone: async clonedDocument => {
+        const clonedFonts = await clonedDocument.fonts.load('400 58pt "Great Vibes"', recipientName);
+        await clonedDocument.fonts.ready;
+        if (!clonedFonts.length) throw new Error("Font Great Vibes gagal dimuat pada proses render PDF.");
+      },
+      scale: 2,
+      useCORS: true,
+      width: 1123,
+      windowHeight: 794,
+      windowWidth: 1123,
+    });
+    const pdf = new jsPDF({ orientation: "landscape", unit: "mm", format: "a4", compress: true });
+    pdf.addImage(canvas.toDataURL("image/jpeg", 0.96), "JPEG", 0, 0, 297, 210, undefined, "FAST");
+    return pdf.output("blob");
+  } finally {
+    if (rendererFontFace) document.fonts.delete(rendererFontFace);
+    frame.remove();
+  }
+}
+
 
 /* Ilustrasi banner Magang — gaya sama dengan IsometricIllustration di Dashboard */
 function MagangIllustration() {
@@ -205,61 +278,26 @@ export default function MagangDashboard() {
   const [detailStatus, setDetailStatus] = useState<"loading" | "ready" | "error">("loading");
   const detailRequest = useRef<symbol | null>(null);
 
-  // NDA Modal state
-  const [isNdaModalOpen, setIsNdaModalOpen] = useState(false);
-  const [ndaFormData, setNdaFormData] = useState({
-    magangId: "",
-    tanggal: new Date().toISOString().split("T")[0],
-  });
-
-  // Upload NDA Modal State
-  const [isUploadNdaModalOpen, setIsUploadNdaModalOpen] = useState(false);
-  const [targetMagangForNda, setTargetMagangForNda] = useState<any>(null);
-  const [uploadNdaFile, setUploadNdaFile] = useState<File | null>(null);
-  const [isUploadingNda, setIsUploadingNda] = useState(false);
-
-  const handleOpenUploadNdaModal = (magang: any) => {
-    setTargetMagangForNda(magang);
-    setUploadNdaFile(null);
-    setIsUploadNdaModalOpen(true);
-  };
-
-  const handleSaveNdaUpload = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!targetMagangForNda || !uploadNdaFile) return;
-
-    try {
-      setIsUploadingNda(true);
-      await uploadMagangNda(targetMagangForNda.id, uploadNdaFile);
-      await fetchData();
-      setIsUploadNdaModalOpen(false);
-      setUploadNdaFile(null);
-      alert("File NDA berhasil diupload!");
-    } catch (err: any) {
-      console.error(err);
-      alert("Gagal mengupload file NDA: " + (err.response?.data?.message || err.message));
-    } finally {
-      setIsUploadingNda(false);
+  const handlePublishCertificate = async (item: any) => {
+    if (item.status_seleksi !== "diterima") throw new Error("Peserta harus berstatus diterima sebelum sertifikat diterbitkan.");
+    if (!isMagangPeriodEnded(item.tgl_selesai)) throw new Error("Periode magang belum selesai.");
+    if (!item.nda_validated_at) {
+      throw new Error("NDA harus disetujui mentor sebelum sertifikat diterbitkan.");
     }
-  };
-
-  const handlePrintCertificate = async (item: any) => {
     if (!item.dinilai_at) {
-      alert("Selesaikan penilaian peserta sebelum mencetak draf sertifikat.");
-      return;
+      throw new Error("Selesaikan penilaian peserta sebelum sertifikat diterbitkan.");
     }
+    const participantName = String(item.nama || "Peserta Magang");
     item = Object.fromEntries(Object.entries(item).map(([key, value]) => [key, typeof value === "string" ? escapePrintHtml(value) : value]));
 
     const periodText = formatCertificatePeriod(item.tgl_mulai, item.tgl_selesai);
     const logoUrl = typeof window !== "undefined"
       ? window.location.origin + "/logo-diskominfo-jabar-horizontal.png"
       : "/logo-diskominfo-jabar-horizontal.png";
-
-    const printWindow = window.open("", "_blank");
-    if (!printWindow) {
-      alert("Gagal membuka jendela cetak. Mohon izinkan pop-up di browser Anda.");
-      return;
-    }
+    const medalUrl = typeof window !== "undefined"
+      ? window.location.origin + "/medali-sertifikat-emas.png"
+      : "/medali-sertifikat-emas.png";
+    const certificateNameFontUrl = window.location.origin + "/fonts/GreatVibes-Regular.ttf";
 
     const htmlContent = `
       <!DOCTYPE html>
@@ -269,8 +307,15 @@ export default function MagangDashboard() {
         <title>Sertifikat Magang - ${item.nama}</title>
         <link rel="preconnect" href="https://fonts.googleapis.com">
         <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-        <link href="https://fonts.googleapis.com/css2?family=Great+Vibes&family=Plus+Jakarta+Sans:ital,wght@0,400;0,500;0,600;0,700;0,800;1,400&display=swap" rel="stylesheet">
+        <link href="https://fonts.googleapis.com/css2?family=Poppins:wght@400;700&display=swap" rel="stylesheet">
         <style>
+          @font-face {
+            font-family: "Great Vibes";
+            font-style: normal;
+            font-weight: 400;
+            font-display: block;
+            src: url("${certificateNameFontUrl}") format("truetype");
+          }
           @page {
             size: A4 landscape;
             margin: 0 !important;
@@ -293,7 +338,7 @@ export default function MagangDashboard() {
             padding: 0;
             width: 297mm;
             height: 210mm;
-            font-family: 'Plus Jakarta Sans', Arial, sans-serif;
+            font-family: 'Poppins', Arial, sans-serif;
             background-color: #ffffff;
             position: relative;
             overflow: hidden;
@@ -304,7 +349,7 @@ export default function MagangDashboard() {
             position: absolute;
             inset: 0;
             z-index: 1;
-            opacity: 0.45;
+            opacity: 0.85;
             pointer-events: none;
             width: 100%;
             height: 100%;
@@ -314,7 +359,7 @@ export default function MagangDashboard() {
             position: absolute;
             top: 0;
             left: 0;
-            height: 220px;
+            height: 210px;
             width: 14px;
             background-color: #1674BA;
             z-index: 2;
@@ -333,14 +378,14 @@ export default function MagangDashboard() {
           .geo-tl {
             position: absolute;
             top: 0;
-            left: 14px;
+            left: 29px;
             z-index: 2;
           }
-          .geo-tl .block-teal-1 { position: absolute; top: 12px; left: 0; width: 22px; height: 50px; background-color: #14AF5B; }
-          .geo-tl .block-blue-1 { position: absolute; top: 12px; left: 26px; width: 38px; height: 95px; background-color: #1674BA; }
-          .geo-tl .block-yellow-1 { position: absolute; top: 38px; left: 68px; width: 44px; height: 35px; background-color: #FCDC01; }
-          .geo-tl .block-teal-2 { position: absolute; top: 125px; left: 0; width: 62px; height: 32px; background-color: #14AF5B; }
-          .geo-tl .block-yellow-2 { position: absolute; top: 165px; left: 0; width: 22px; height: 50px; background-color: #FCDC01; }
+          .geo-tl .block-teal-1 { position: absolute; top: 14px; left: 0; width: 24px; height: 46px; background-color: #14AF5B; }
+          .geo-tl .block-blue-1 { position: absolute; top: 24px; left: 38px; width: 27px; height: 71px; background-color: #1674BA; }
+          .geo-tl .block-yellow-1 { position: absolute; top: 24px; left: 78px; width: 43px; height: 25px; background-color: #FCDC01; }
+          .geo-tl .block-teal-2 { position: absolute; top: 105px; left: 0; width: 64px; height: 24px; background-color: #14AF5B; }
+          .geo-tl .block-yellow-2 { position: absolute; top: 138px; left: 0; width: 24px; height: 39px; background-color: #FCDC01; }
 
           .geo-br {
             position: absolute;
@@ -348,109 +393,135 @@ export default function MagangDashboard() {
             right: 0;
             z-index: 2;
           }
-          .geo-br .block-yellow-1 { position: absolute; bottom: 215px; right: 14px; width: 45px; height: 35px; background-color: #FCDC01; }
-          .geo-br .block-teal-1 { position: absolute; bottom: 175px; right: 14px; width: 120px; height: 35px; background-color: #14AF5B; }
-          .geo-br .block-blue-1 { position: absolute; bottom: 48px; right: 80px; width: 50px; height: 120px; background-color: #1674BA; }
-          .geo-br .block-yellow-2 { position: absolute; bottom: 110px; right: 14px; width: 60px; height: 38px; background-color: #FCDC01; }
-          .geo-br .block-teal-2 { position: absolute; bottom: 14px; right: 14px; width: 45px; height: 90px; background-color: #14AF5B; }
-          .geo-br .block-yellow-3 { position: absolute; bottom: 35px; right: 145px; width: 75px; height: 42px; background-color: #FCDC01; }
-          .geo-br .bottom-bar { position: absolute; bottom: 0; right: 0; width: 340px; height: 16px; background-color: #1674BA; }
-          .geo-br .right-bar { position: absolute; bottom: 0; right: 0; height: 365px; width: 14px; background-color: #1674BA; }
+          .geo-br .block-yellow-1 { position: absolute; bottom: 247px; right: 43px; width: 44px; height: 69px; background-color: #FCDC01; }
+          .geo-br .block-teal-1 { position: absolute; bottom: 188px; right: 44px; width: 116px; height: 41px; background-color: #14AF5B; }
+          .geo-br .block-blue-1 { position: absolute; bottom: 22px; right: 111px; width: 50px; height: 148px; background-color: #1674BA; }
+          .geo-br .block-yellow-2 { position: absolute; bottom: 120px; right: 44px; width: 43px; height: 52px; background-color: #FCDC01; }
+          .geo-br .block-teal-2 { position: absolute; bottom: 22px; right: 44px; width: 43px; height: 83px; background-color: #14AF5B; }
+          .geo-br .block-yellow-3 { position: absolute; bottom: 39px; right: 184px; width: 77px; height: 49px; background-color: #FCDC01; }
+          .geo-br .bottom-bar { position: absolute; bottom: 0; right: 16px; width: 145px; height: 20px; background-color: #1674BA; }
+          .geo-br .right-bar { position: absolute; bottom: 0; right: 0; height: 377px; width: 16px; background-color: #1674BA; }
 
           .logo-badge {
             position: absolute;
-            top: 70px;
+            top: 68px;
             right: 64px;
             z-index: 3;
+            padding: 16px 39px;
+            border: 1.5px solid #dce2e9;
+            border-radius: 9999px;
+            background: rgba(255, 255, 255, 0.98);
+            box-shadow: 0 3px 8px rgba(15, 23, 42, 0.08);
             display: flex;
             align-items: center;
           }
           .logo-badge img {
-            height: 60px;
+            height: 64px;
             width: auto;
           }
 
           .watermark-logo {
             position: absolute;
-            top: 50%;
-            left: 34%;
+            top: 52%;
+            left: 41%;
             transform: translate(-50%, -50%);
             z-index: 1;
-            opacity: 0.07;
+            opacity: 0.1;
             pointer-events: none;
           }
           .watermark-logo img {
-            width: 360px;
+            width: 620px;
             height: auto;
           }
 
           .cert-container {
-            position: relative;
+            position: absolute;
+            inset: 0;
             z-index: 10;
-            padding: 160px 80px 40px 130px;
+            padding: 0;
             text-align: left;
-            display: flex;
-            flex-direction: column;
-            justify-content: flex-start;
+            display: block;
           }
 
           .header-title {
-            font-family: 'Plus Jakarta Sans', sans-serif;
-            font-size: 48pt;
-            font-weight: 800;
-            color: #081B4B;
-            margin: 0 0 2px 0;
-            letter-spacing: -0.5px;
+            position: absolute;
+            top: 120px;
+            left: 130px;
+            font-family: 'Poppins', Arial, sans-serif;
+            font-size: 49pt;
+            font-weight: 700;
+            color: #00095C;
+            margin: 0;
+            letter-spacing: 0;
             text-align: left;
           }
 
           .header-subtitle {
-            font-size: 13.5pt;
-            font-weight: 500;
-            color: #334155;
-            margin: 0 0 16px 0;
+            position: absolute;
+            top: 210px;
+            left: 134px;
+            font-family: 'Poppins', Arial, sans-serif;
+            font-size: 20pt;
+            font-weight: 400;
+            color: #00095C;
+            margin: 0;
             text-align: left;
           }
 
           .recipient-name {
-            font-family: 'Great Vibes', cursive;
-            font-size: 46pt;
+            position: absolute;
+            top: 280px;
+            left: 134px;
+            width: 816px;
+            max-width: calc(100% - 220px);
+            font-family: 'Great Vibes';
+            font-size: 58pt;
             font-weight: 400;
-            color: #091D4C;
-            margin: 0 0 16px 0;
-            line-height: 1.2;
+            color: #00095C;
+            margin: 0;
+            line-height: 1.1;
             text-align: left;
+            white-space: nowrap;
           }
 
           .cert-body {
-            font-size: 12pt;
-            line-height: 1.55;
-            color: #1e293b;
+            position: absolute;
+            top: 390px;
+            left: 130px;
+            width: 816px;
+            max-width: calc(100% - 220px);
+            font-family: 'Poppins', Arial, sans-serif;
+            font-size: 16pt;
+            line-height: 1.36;
+            color: #00095C;
             text-align: justify;
-            max-width: 810px;
             margin: 0;
-            font-weight: 500;
+            font-weight: 400;
           }
 
           .cert-body strong {
             font-weight: 700;
-            color: #0f172a;
+            color: #00095C;
           }
 
           .footer-section {
+            position: absolute;
+            top: 560px;
+            left: 130px;
             display: flex;
-            align-items: flex-end;
+            align-items: flex-start;
             justify-content: flex-start;
-            gap: 30px;
+            gap: 94px;
             padding: 0;
-            margin-top: 28px;
+            margin: 0;
           }
 
           .esign-box {
             border: 1.5px solid #1e293b;
-            border-radius: 16px;
+            border-radius: 18px;
             padding: 10px 14px;
-            width: 370px;
+            width: 376px;
+            min-height: 124px;
             background: #ffffff;
             display: flex;
             align-items: center;
@@ -497,32 +568,40 @@ export default function MagangDashboard() {
           }
 
           .gold-medal {
-            width: 100px;
-            height: 100px;
-            margin-bottom: 6px;
+            display: block;
+            width: 104px;
+            height: 134px;
+          }
+          .gold-medal img {
+            display: block;
+            width: 100%;
+            height: 100%;
+            object-fit: contain;
           }
         </style>
       </head>
       <body>
 
-        <svg class="bg-waves" viewBox="0 0 1000 700" fill="none" xmlns="http://www.w3.org/2000/svg">
-          <!-- Upper Wave Ribbon (4px spacing) -->
-          <path d="M-100 180 C150 80, 350 380, 600 230 C850 80, 1050 330, 1200 180" stroke="#CBD5E1" stroke-width="1" fill="none"/>
-          <path d="M-100 184 C150 84, 350 384, 600 234 C850 84, 1050 334, 1200 184" stroke="#D1D5DB" stroke-width="1" fill="none"/>
-          <path d="M-100 188 C150 88, 350 388, 600 238 C850 88, 1050 338, 1200 188" stroke="#E2E8F0" stroke-width="1" fill="none"/>
-          <path d="M-100 192 C150 92, 350 392, 600 242 C850 92, 1050 342, 1200 192" stroke="#E5E7EB" stroke-width="1" fill="none"/>
-          <path d="M-100 196 C150 96, 350 396, 600 246 C850 96, 1050 346, 1200 196" stroke="#E2E8F0" stroke-width="1" fill="none"/>
-          <path d="M-100 200 C150 100, 350 400, 600 250 C850 100, 1050 350, 1200 200" stroke="#CBD5E1" stroke-width="1" fill="none"/>
-          <path d="M-100 204 C150 104, 350 404, 600 254 C850 104, 1050 354, 1200 204" stroke="#E2E8F0" stroke-width="1" fill="none"/>
-          <path d="M-100 208 C150 108, 350 408, 600 258 C850 108, 1050 358, 1200 208" stroke="#F1F5F9" stroke-width="1" fill="none"/>
-
-          <!-- Lower Wave Ribbon (4px spacing) -->
-          <path d="M-100 480 C200 330, 450 630, 750 430 C950 300, 1100 480, 1200 430" stroke="#CBD5E1" stroke-width="1" fill="none"/>
-          <path d="M-100 484 C200 334, 450 634, 750 434 C950 304, 1100 484, 1200 434" stroke="#D1D5DB" stroke-width="1" fill="none"/>
-          <path d="M-100 488 C200 338, 450 638, 750 438 C950 308, 1100 488, 1200 438" stroke="#E2E8F0" stroke-width="1" fill="none"/>
-          <path d="M-100 492 C200 342, 450 642, 750 442 C950 312, 1100 492, 1200 442" stroke="#E5E7EB" stroke-width="1" fill="none"/>
-          <path d="M-100 496 C200 346, 450 646, 750 446 C950 316, 1100 496, 1200 446" stroke="#E2E8F0" stroke-width="1" fill="none"/>
-          <path d="M-100 500 C200 350, 450 650, 750 450 C950 320, 1100 500, 1200 450" stroke="#CBD5E1" stroke-width="1" fill="none"/>
+        <svg class="bg-waves" viewBox="0 0 842 596" preserveAspectRatio="none" fill="none" xmlns="http://www.w3.org/2000/svg">
+          <g stroke="#D8E2EF" stroke-width="1.3">
+            <path d="M365 -25 C380 42 397 135 424 178 C450 219 478 204 508 165 C557 101 598 52 650 27 C721 -8 800 17 850 102 C873 141 886 192 895 252"/>
+            <path d="M365 -25 C380 42 397 135 424 178 C450 219 478 204 508 165 C557 101 598 52 650 27 C721 -8 800 17 850 102 C873 141 886 192 895 252" transform="translate(0 5)"/>
+            <path d="M365 -25 C380 42 397 135 424 178 C450 219 478 204 508 165 C557 101 598 52 650 27 C721 -8 800 17 850 102 C873 141 886 192 895 252" transform="translate(0 10)"/>
+            <path d="M365 -25 C380 42 397 135 424 178 C450 219 478 204 508 165 C557 101 598 52 650 27 C721 -8 800 17 850 102 C873 141 886 192 895 252" transform="translate(0 15)"/>
+            <path d="M365 -25 C380 42 397 135 424 178 C450 219 478 204 508 165 C557 101 598 52 650 27 C721 -8 800 17 850 102 C873 141 886 192 895 252" transform="translate(0 20)"/>
+            <path d="M365 -25 C380 42 397 135 424 178 C450 219 478 204 508 165 C557 101 598 52 650 27 C721 -8 800 17 850 102 C873 141 886 192 895 252" transform="translate(0 25)"/>
+            <path d="M365 -25 C380 42 397 135 424 178 C450 219 478 204 508 165 C557 101 598 52 650 27 C721 -8 800 17 850 102 C873 141 886 192 895 252" transform="translate(0 30)"/>
+            <path d="M365 -25 C380 42 397 135 424 178 C450 219 478 204 508 165 C557 101 598 52 650 27 C721 -8 800 17 850 102 C873 141 886 192 895 252" transform="translate(0 35)"/>
+            <path d="M365 -25 C380 42 397 135 424 178 C450 219 478 204 508 165 C557 101 598 52 650 27 C721 -8 800 17 850 102 C873 141 886 192 895 252" transform="translate(0 40)"/>
+            <path d="M-35 214 C24 274 42 340 103 389 C168 442 255 465 313 444 C365 425 380 388 412 363 C451 331 489 337 532 369 C600 419 672 443 745 428 C804 416 840 394 876 368"/>
+            <path d="M-35 214 C24 274 42 340 103 389 C168 442 255 465 313 444 C365 425 380 388 412 363 C451 331 489 337 532 369 C600 419 672 443 745 428 C804 416 840 394 876 368" transform="translate(0 5)"/>
+            <path d="M-35 214 C24 274 42 340 103 389 C168 442 255 465 313 444 C365 425 380 388 412 363 C451 331 489 337 532 369 C600 419 672 443 745 428 C804 416 840 394 876 368" transform="translate(0 10)"/>
+            <path d="M-35 214 C24 274 42 340 103 389 C168 442 255 465 313 444 C365 425 380 388 412 363 C451 331 489 337 532 369 C600 419 672 443 745 428 C804 416 840 394 876 368" transform="translate(0 15)"/>
+            <path d="M-35 214 C24 274 42 340 103 389 C168 442 255 465 313 444 C365 425 380 388 412 363 C451 331 489 337 532 369 C600 419 672 443 745 428 C804 416 840 394 876 368" transform="translate(0 20)"/>
+            <path d="M-35 214 C24 274 42 340 103 389 C168 442 255 465 313 444 C365 425 380 388 412 363 C451 331 489 337 532 369 C600 419 672 443 745 428 C804 416 840 394 876 368" transform="translate(0 25)"/>
+            <path d="M-35 214 C24 274 42 340 103 389 C168 442 255 465 313 444 C365 425 380 388 412 363 C451 331 489 337 532 369 C600 419 672 443 745 428 C804 416 840 394 876 368" transform="translate(0 30)"/>
+            <path d="M-35 214 C24 274 42 340 103 389 C168 442 255 465 313 444 C365 425 380 388 412 363 C451 331 489 337 532 369 C600 419 672 443 745 428 C804 416 840 394 876 368" transform="translate(0 35)"/>
+          </g>
         </svg>
 
         <div class="geo-top-bar"></div>
@@ -559,10 +638,10 @@ export default function MagangDashboard() {
 
           <div>
             <h1 class="header-title">Sertifikat</h1>
-            <p class="header-subtitle">Diberikan kepada :</p>
+            <p class="header-subtitle">Diberikan kepada:</p>
             <div class="recipient-name">${item.nama}</div>
             <div class="cert-body">
-              Yang telah selesai melaksanakan Magang di Dinas Komunikasi dan Informatika Provinsi Jawa Barat, pada <strong>${periodText}</strong> dan yang bersangkutan dinyatakan memenuhi persyaratan dan peraturan yang berlaku, sehingga kepadanya diberikan sertifikat.
+              Yang telah selesai melaksanakan Magang di Dinas Komunikasi dan Informatika Provinsi Jawa Barat, pada ${periodText} dan yang bersangkutan dinyatakan memenuhi persyaratan dan peraturan yang berlaku, sehingga kepadanya diberikan sertifikat.
             </div>
           </div>
 
@@ -576,47 +655,22 @@ export default function MagangDashboard() {
             </div>
 
             <div class="gold-medal">
-              <svg viewBox="0 0 100 100" fill="none" xmlns="http://www.w3.org/2000/svg">
-                <defs>
-                  <radialGradient id="medal-gold" cx="38%" cy="30%" r="70%">
-                    <stop offset="0%" stop-color="#FFF8D6"/>
-                    <stop offset="42%" stop-color="#FBBF24"/>
-                    <stop offset="72%" stop-color="#D97706"/>
-                    <stop offset="100%" stop-color="#92400E"/>
-                  </radialGradient>
-                  <radialGradient id="medal-center" cx="38%" cy="30%" r="70%">
-                    <stop offset="0%" stop-color="#FFFBEB"/>
-                    <stop offset="55%" stop-color="#FDE68A"/>
-                    <stop offset="100%" stop-color="#B45309"/>
-                  </radialGradient>
-                </defs>
-                <path d="M38 65 L28 95 L40 88 L48 95 L43 65 Z" fill="#D97706"/>
-                <path d="M62 65 L57 95 L65 88 L77 95 L67 65 Z" fill="#B45309"/>
-                <circle cx="50" cy="45" r="38" fill="url(#medal-gold)" stroke="#92400E" stroke-width="1"/>
-                <circle cx="50" cy="45" r="32" fill="none" stroke="#FEF3C7" stroke-opacity=".8" stroke-width="1.5"/>
-                <circle cx="50" cy="45" r="27" fill="url(#medal-center)" stroke="#B45309" stroke-width="1.5"/>
-                <circle cx="50" cy="45" r="22" fill="none" stroke="#D97706" stroke-opacity=".8"/>
-                <path d="M50 29 L54 38 L64 39 L57 46 L59 56 L50 51 L41 56 L43 46 L36 39 L46 38 Z" fill="#B45309"/>
-              </svg>
+              <img src="${medalUrl}" alt="Medali emas dengan pita" />
             </div>
 
           </div>
 
         </div>
 
-        <script>
-          window.onload = function() {
-            setTimeout(function() {
-              window.print();
-            }, 300);
-          };
-        </script>
       </body>
       </html>
     `;
 
-    printWindow.document.write(htmlContent);
-    printWindow.document.close();
+    const pdf = await createCertificatePdf(htmlContent);
+    const safeName = participantName.replace(/[<>:"/\\|?*\u0000-\u001F]/g, " ").replace(/\s+/g, " ").trim();
+    const formData = new FormData();
+    formData.append("sertifikat_file", pdf, `Sertifikat Magang - ${safeName || "Peserta Magang"}.pdf`);
+    return terbitkanDrafSertifikatMagang(item.id, formData);
   };
 
 
@@ -625,7 +679,6 @@ export default function MagangDashboard() {
 
 
 
-  const availableMagangs = magangs.filter(m => m.status_seleksi === "diterima");
 
   // Form state
   const [formData, setFormData] = useState({
@@ -730,31 +783,13 @@ export default function MagangDashboard() {
     setCvFile(null);
   };
 
-  const handleOpenNdaModal = () => {
-    const unprinted = availableMagangs;
-    setNdaFormData({
-      magangId: unprinted.length > 0 ? String(unprinted[0].id) : "",
-      tanggal: new Date().toISOString().split("T")[0],
-    });
-    setIsNdaModalOpen(true);
-  };
-
-  const handleOpenNdaModalForMagang = (magangId: number) => {
-    setNdaFormData({
-      magangId: String(magangId),
-      tanggal: new Date().toISOString().split("T")[0],
-    });
-    setIsNdaModalOpen(true);
-  };
-
-  const handlePrintNda = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!ndaFormData.magangId) {
-      alert("Silakan pilih nama peserta magang terlebih dahulu.");
+  const handlePrintNda = async (magangId: number, tanggal: string) => {
+    if (!tanggal) {
+      alert("Tentukan tanggal yang akan dicantumkan pada dokumen NDA.");
       return;
     }
 
-    const rawSelected = magangs.find((m) => String(m.id) === String(ndaFormData.magangId));
+    const rawSelected = magangs.find((m) => Number(m.id) === magangId);
     const selected = rawSelected ? Object.fromEntries(Object.entries(rawSelected).map(([key, value]) => [key, typeof value === "string" ? escapePrintHtml(value) : value])) : null;
     if (!selected) {
       alert("Data peserta magang tidak ditemukan.");
@@ -762,8 +797,13 @@ export default function MagangDashboard() {
     }
 
     if (selected.status_seleksi !== "diterima") { alert("Peserta harus diterima sebelum mencetak NDA."); return; }
-    const fullDateText = formatIndonesianFullDateText(ndaFormData.tanggal);
-    const generatedNomorSurat = String(selected.nomor_nda || "DRAF BELUM DISAHKAN");
+    const fullDateText = formatIndonesianFullDateText(tanggal);
+    const safeFilePart = (value: string) =>
+      value.replace(/[<>:"/\\|?*\u0000-\u001F]/g, " ").replace(/\s+/g, " ").trim();
+    const printDocumentTitle = [
+      "NDA",
+      safeFilePart(String(rawSelected.nama || "Peserta Magang")),
+    ].filter(Boolean).join(" - ");
 
     const printWindow = window.open("", "_blank");
     if (!printWindow) {
@@ -771,12 +811,45 @@ export default function MagangDashboard() {
       return;
     }
 
+    let masterNda: Awaited<ReturnType<typeof getMagangNdaTemplate>>;
+    try {
+      masterNda = await getMagangNdaTemplate();
+    } catch (error: unknown) {
+      printWindow.close();
+      const errorMessage = axios.isAxiosError<{ message?: string }>(error)
+        ? error.response?.data?.message
+        : undefined;
+      alert(errorMessage || "Gagal memuat template NDA aktif untuk peserta magang.");
+      return;
+    }
+
+    const masterTitle = masterNda.judul.trim();
+    const firstPartyName = masterNda.nama_pihak_pertama.trim();
+    const firstPartyInstitution = masterNda.instansi_pihak_pertama?.trim();
+    if (!masterTitle || !firstPartyName || !firstPartyInstitution) {
+      printWindow.close();
+      alert("Lengkapi judul, nama pejabat, dan instansi pada master NDA aktif sebelum mencetak.");
+      return;
+    }
+
+    const masterTitleHtml = escapePrintHtml(masterTitle);
+    const masterTitleHeading = escapePrintHtml(masterTitle.toUpperCase());
+    const firstPartyNameHtml = escapePrintHtml(firstPartyName);
+    const firstPartyNipHtml = escapePrintHtml(masterNda.nip_pihak_pertama?.trim() || "-");
+    const firstPartyPosition = masterNda.jabatan_pihak_pertama?.trim() || "-";
+    const firstPartyPositionHtml = escapePrintHtml(firstPartyPosition);
+    const firstPartyInstitutionHtml = escapePrintHtml(firstPartyInstitution);
+    const masterClause = masterNda.klausul_perjanjian?.trim();
+    const masterClauseHtml = masterClause
+      ? `<p class="nda-master-clause"><strong>Klausul utama kerahasiaan:</strong><br>${escapePrintHtml(masterClause)}</p>`
+      : "";
+
     const htmlContent = `
       <!DOCTYPE html>
       <html lang="id">
       <head>
         <meta charset="UTF-8">
-        <title></title>
+        <title>${escapePrintHtml(printDocumentTitle)}</title>
         <style>
           ${gayaKopSuratMagang}
           *, *:before, *:after {
@@ -829,6 +902,9 @@ export default function MagangDashboard() {
           .sub-block-2 {
             padding-left: 15px;
           }
+          .nda-master-clause {
+            white-space: pre-line;
+          }
           .signature-container {
             margin-top: 40px;
             display: flex;
@@ -859,18 +935,16 @@ export default function MagangDashboard() {
       </head>
       <body>
 
-        ${kopSuratMagang(window.location.origin, `PERJANJIAN<br>
-          LARANGAN PENGUNGKAPAN DAN KERAHASIAAN<br>
+        ${kopSuratMagang(window.location.origin, `${masterTitleHeading}<br>
           ANTARA<br>
-          ${namaDinasMagang}<br>
+          ${escapePrintHtml(firstPartyInstitution.toUpperCase())}<br>
           DENGAN<br>
           PESERTA MAGANG<br>
           ${escapePrintHtml(String(rawSelected.nama_kampus || "").toUpperCase())}<br>
-          <div class="doc-no">${generatedNomorSurat}</div>
         `)}
 
         <p>
-          Perjanjian Larangan Pengungkapan dan Kerahasiaan (untuk selanjutnya disebut sebagai "Perjanjian") ini diadakan dan ditandatangani pada hari ${fullDateText}, antara:
+          <strong>${masterTitleHtml}</strong> (untuk selanjutnya disebut sebagai "Perjanjian") ini diadakan dan ditandatangani pada hari ${fullDateText}, antara:
         </p>
 
         <div class="party-block">
@@ -878,21 +952,21 @@ export default function MagangDashboard() {
             <tr>
               <td class="label">1. Nama</td>
               <td class="colon">:</td>
-              <td>[Pejabat sesuai template resmi dinas]</td>
+              <td>${firstPartyNameHtml}</td>
             </tr>
             <tr>
               <td class="label">&nbsp;&nbsp;&nbsp;NIP</td>
               <td class="colon">:</td>
-              <td>[NIP pejabat]</td>
+              <td>${firstPartyNipHtml}</td>
             </tr>
             <tr>
               <td class="label">&nbsp;&nbsp;&nbsp;Jabatan</td>
               <td class="colon">:</td>
-              <td>[Jabatan sesuai kewenangan]</td>
+              <td>${firstPartyPositionHtml}</td>
             </tr>
           </table>
           <p style="margin-left: 0;">
-            yang bertindak sebagai dan atas nama Dinas Komunikasi dan Informatika Provinsi Jawa Barat untuk selanjutnya disebut sebagai <strong>PIHAK PERTAMA</strong>.
+            yang bertindak sebagai dan atas nama ${firstPartyInstitutionHtml} untuk selanjutnya disebut sebagai <strong>PIHAK PERTAMA</strong>.
           </p>
         </div>
 
@@ -901,7 +975,22 @@ export default function MagangDashboard() {
             <tr>
               <td class="label">2. Nama</td>
               <td class="colon">:</td>
-              <td>${selected.nama}<br>NIM/NIS: ${selected.nim || "-"}<br>Jurusan: ${selected.jurusan || "-"}<br>Alamat: ${selected.alamat || "-"}</td>
+              <td>${selected.nama}</td>
+            </tr>
+            <tr>
+              <td class="label">&nbsp;&nbsp;&nbsp;NIM/NIS</td>
+              <td class="colon">:</td>
+              <td>${selected.nim || "-"}</td>
+            </tr>
+            <tr>
+              <td class="label">&nbsp;&nbsp;&nbsp;Jurusan</td>
+              <td class="colon">:</td>
+              <td>${selected.jurusan || "-"}</td>
+            </tr>
+            <tr>
+              <td class="label">&nbsp;&nbsp;&nbsp;Alamat</td>
+              <td class="colon">:</td>
+              <td>${selected.alamat || "-"}</td>
             </tr>
             <tr>
               <td class="label">&nbsp;&nbsp;&nbsp;Jabatan</td>
@@ -910,7 +999,7 @@ export default function MagangDashboard() {
             </tr>
           </table>
           <p style="margin-left: 0;">
-            yang bertindak sebagai Peserta Magang Dari ${selected.nama_kampus} untuk selanjutnya disebut Sebagian <strong>PIHAK KEDUA</strong>.
+            yang bertindak sebagai peserta magang dari ${selected.nama_kampus} untuk selanjutnya disebut sebagai <strong>PIHAK KEDUA</strong>.
           </p>
         </div>
 
@@ -950,6 +1039,7 @@ export default function MagangDashboard() {
 
         <div class="section-title">2. KERAHASIAAN</div>
         <div class="sub-block">
+          ${masterClauseHtml}
           <p>a. Pihak Yang Menerima dengan ini setuju bahwa Informasi Rahasia merupakan hak milik dari, dan dimiliki oleh Pihak Yang Mengungkapkan. Tidak ada satu ketentuan pun dalam Perjanjian ini yang memberikan pengertian atau penafsiran, atau dapat ditafsirkan bahwa setiap Informasi Rahasia yang diberikan, dikirimkan atau diungkapkan kepada Pihak Yang Menerima adalah bentuk dari pengalihan kepemilikan, hibah, pemberian opsi, atau pemberian lisensi hak kekayaan intelektual atas Informasi Rahasia;</p>
           <p>b. Dengan diberikan atau diungkapkannya Informasi Rahasia oleh Pihak Yang Mengungkapkan kepada Pihak Yang Menerima, Pihak Yang Menerima wajib untuk:</p>
           <div class="sub-block-2">
@@ -1013,9 +1103,9 @@ export default function MagangDashboard() {
 
         <div class="signature-container">
           <div class="signature-box">
-            <div class="signature-title">PIHAK KESATU</div>
-            <div class="signature-role">[Jabatan sesuai kewenangan],</div>
-            <div class="signature-name">[Nama pejabat sesuai dokumen resmi]</div>
+            <div class="signature-title">PIHAK PERTAMA</div>
+            <div class="signature-role">${firstPartyPositionHtml},</div>
+            <div class="signature-name">${firstPartyNameHtml}</div>
           </div>
           <div class="signature-box">
             <div class="signature-title">PIHAK KEDUA</div>
@@ -1035,7 +1125,6 @@ export default function MagangDashboard() {
 
     printWindow.document.write(htmlContent);
     printWindow.document.close();
-    setIsNdaModalOpen(false);
   };
 
   const handleSave = async (e: React.FormEvent) => {
@@ -1526,9 +1615,8 @@ export default function MagangDashboard() {
               setIsModalOpen(false);
               await fetchData();
             }}
-            onNda={() => { setIsModalOpen(false); handleOpenNdaModalForMagang(selectedMagang.id); }}
-            onUploadNda={() => { setIsModalOpen(false); handleOpenUploadNdaModal(selectedMagang); }}
-            onPrintCertificate={() => handlePrintCertificate(selectedMagang)} />
+            onNda={(tanggal) => handlePrintNda(selectedMagang.id, tanggal)}
+            onPublishCertificate={() => handlePublishCertificate(selectedMagang)} />
         ) : modalMode === "add" ? (
           <FormPendaftaranMagang onClose={() => setIsModalOpen(false)} onRegistered={fetchData} />
         ) : (
@@ -1666,140 +1754,6 @@ export default function MagangDashboard() {
         )}
       </Modal>
 
-      {/* ── MODAL CETAK NDA ── */}
-      <Modal
-        isOpen={isNdaModalOpen}
-        onClose={() => setIsNdaModalOpen(false)}
-        title="Cetak Surat NDA (Non-Disclosure Agreement)"
-        size="md"
-      >
-        <FormValidasiMagang onSubmit={handlePrintNda} className="space-y-5">
-          <div>
-            <label className="block text-xs font-bold text-slate-700 mb-1">
-              Nama Peserta Magang
-            </label>
-            <div className="w-full border border-slate-200 bg-slate-50/80 rounded-lg px-3 py-2.5 text-sm font-semibold text-slate-800">
-              {magangs.find((m) => String(m.id) === String(ndaFormData.magangId))
-                ? `${magangs.find((m) => String(m.id) === String(ndaFormData.magangId))?.nama} - ${magangs.find((m) => String(m.id) === String(ndaFormData.magangId))?.nama_kampus}`
-                : "-"}
-            </div>
-            {ndaFormData.magangId && (
-              <p className="mt-1.5 text-xs text-slate-500 font-medium">
-                Referensi Draf (Otomatis):{" "}
-                <span className="font-bold text-slate-800">
-                  {magangs.find((m) => String(m.id) === String(ndaFormData.magangId))?.nomor_nda || "DRAF BELUM DISAHKAN"}
-                </span>
-              </p>
-            )}
-          </div>
-
-          <div>
-            <label className="block text-xs font-bold text-slate-700 mb-1">
-              Tanggal Surat NDA
-            </label>
-            <input
-              type="date"
-              required
-              value={ndaFormData.tanggal}
-              onChange={(e) => setNdaFormData({ ...ndaFormData, tanggal: e.target.value })}
-              className="w-full border border-slate-200 rounded-lg px-3 py-2 text-sm focus:border-blue-500 focus:ring-1 focus:ring-blue-500 outline-none transition-all"
-            />
-            {ndaFormData.tanggal && (
-              <div className="mt-2.5 p-3 bg-blue-50/70 border border-blue-100 rounded-xl text-xs text-blue-950 space-y-1">
-                <span className="font-bold text-blue-900 block">Teks Otomatis Tanggal:</span>
-                <p className="italic font-medium leading-relaxed">
-                  "{formatIndonesianFullDateText(ndaFormData.tanggal)}"
-                </p>
-              </div>
-            )}
-          </div>
-
-          <div className="flex justify-end gap-3 pt-4 border-t border-slate-100">
-            <button
-              type="button"
-              onClick={() => setIsNdaModalOpen(false)}
-              className="px-5 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 text-sm font-bold rounded-xl transition-all"
-            >
-              Batal
-            </button>
-            <button
-              type="submit"
-              className="flex items-center gap-2 px-5 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-bold rounded-xl transition-all shadow-sm"
-            >
-              <Printer size={16} />
-              Cetak Dokumen NDA
-            </button>
-          </div>
-        </FormValidasiMagang>
-      </Modal>
-
-      {/* ── MODAL UPLOAD NDA ── */}
-      <Modal
-        isOpen={isUploadNdaModalOpen}
-        onClose={() => setIsUploadNdaModalOpen(false)}
-        title="Upload Dokumen NDA (Non-Disclosure Agreement)"
-        size="md"
-      >
-        <FormValidasiMagang onSubmit={handleSaveNdaUpload} className="space-y-5">
-          <div>
-            <label className="block text-xs font-bold text-slate-700 mb-1">
-              Peserta Magang
-            </label>
-            <div className="w-full border border-slate-200 bg-slate-50/80 rounded-lg px-3 py-2.5 text-sm font-semibold text-slate-800">
-              {targetMagangForNda ? `${targetMagangForNda.nama} - ${targetMagangForNda.nama_kampus}` : "-"}
-            </div>
-          </div>
-
-          {targetMagangForNda?.nda_file && (
-            <div className="p-3 bg-blue-50 border border-blue-200 rounded-xl text-xs text-blue-900 flex items-center justify-between">
-              <div>
-                <span className="font-bold block mb-0.5">Dokumen Ter-upload:</span>
-                <span className="text-slate-600">File NDA sudah pernah diupload.</span>
-              </div>
-              <a
-                href={targetMagangForNda.nda_file}
-                target="_blank"
-                rel="noreferrer"
-                className="px-3 py-1.5 bg-blue-600 text-white font-bold rounded-lg hover:bg-blue-700 transition-colors flex items-center gap-1"
-              >
-                <FileText size={14} />
-                Lihat File
-              </a>
-            </div>
-          )}
-
-          <div>
-            <label className="block text-xs font-bold text-slate-700 mb-1">
-              Pilih File Dokumen NDA (Khusus Format PDF)
-            </label>
-            <input
-              type="file"
-              required
-              accept=".pdf,application/pdf"
-              onChange={(e) => setUploadNdaFile(e.target.files?.[0] || null)}
-              className="w-full text-sm text-slate-500 file:mr-4 file:py-2 file:px-4 file:rounded-full file:border-0 file:text-xs file:font-semibold file:bg-blue-50 file:text-blue-700 hover:file:bg-blue-100 transition-all cursor-pointer border border-slate-200 rounded-xl p-1"
-            />
-          </div>
-
-          <div className="flex justify-end gap-3 pt-4 border-t border-slate-100">
-            <button
-              type="button"
-              onClick={() => setIsUploadNdaModalOpen(false)}
-              className="px-5 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 text-sm font-bold rounded-xl transition-all"
-            >
-              Batal
-            </button>
-            <button
-              type="submit"
-              disabled={isUploadingNda || !uploadNdaFile}
-              className="flex items-center gap-2 px-5 py-2.5 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-sm font-bold rounded-xl transition-all shadow-sm"
-            >
-              <Upload size={16} />
-              {isUploadingNda ? "Mengupload..." : "Upload Dokumen"}
-            </button>
-          </div>
-        </FormValidasiMagang>
-      </Modal>
     </div>
   );
 }

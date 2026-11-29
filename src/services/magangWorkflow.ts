@@ -67,6 +67,16 @@ export interface MagangWorkflow {
   dokumens?: DokumenMagang[];
   riwayat_perubahan?: { waktu: string; oleh: number; kolom: string[]; alasan?: string }[];
 }
+export const isMagangPeriodEnded = (endDate?: string | null, now = new Date()): boolean => {
+  if (!endDate) return false;
+  const today = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Jakarta",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(now);
+  return endDate.slice(0, 10) <= today;
+};
 export interface OpsiMagang {
   rubrik_telkom: { aspek: string; bobot: number }[];
   mentors: { id: number; name: string; kuota: number | null }[];
@@ -82,6 +92,8 @@ export const simpanKebutuhanKampus = (id: number, payload: FormData | { metode_b
   api.post(`/magang/${id}/kebutuhan-kampus`, payload);
 export const nilaiMagang = (id: number, versi_rubrik_penilaian: string, nilai: string[]) =>
   api.post(`/magang/${id}/penilaian`, { versi_rubrik_penilaian, nilai });
+export const terbitkanDrafSertifikatMagang = (id: number, payload: FormData) =>
+  api.post(`/magang/${id}/sertifikat-draf`, payload);
 export const sahkanMagang = (id: number, payload: FormData) => api.post(`/magang/${id}/pengesahan`, payload);
 export const simpanDokumenMagang = (id: number, payload: FormData) => api.post(`/magang/${id}/dokumen`, payload);
 export const aturPengingatMagang = (id: number, pengingat_hari: number[]) => api.patch(`/magang/${id}/pengingat`, { pengingat_hari });
